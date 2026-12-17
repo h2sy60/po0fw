@@ -1,5 +1,5 @@
 name: po0 防火墙自动加白
-description: 调用 po0 防火墙 API 将本机当前出口 IP 加入白名单。支持多 token（英文逗号分割，一台机器一个），每 5 分钟 cron 与网络变化时自动加白。加白 API 走直连。可选：token 后加 @槽位（如 pgnfw_xxx@0）钉固定坑位、永不被淘汰；api_ip 可改成自己指定的主端点 IP，直连规则会同步跟随，旧官方 IP 保留为备用端点。
+description: 调用 po0 防火墙 API 将本机当前出口 IP 加入白名单。支持多 token（英文逗号分割，一台机器一个），每 1 分钟只读检查、缺失才写入，网络变化时即时触发。加白 API 走直连。可选：token 后加 @槽位（如 pgnfw_xxx@0）钉固定坑位、永不被淘汰；api_ip 可改成自己指定的主端点 IP，直连规则会同步跟随，旧官方 IP 保留为备用端点。
 author: reallinzc
 homepage: https://po0fw.uuuz.de/
 icon: https://po0fw.uuuz.de/icons/po0fw.png
@@ -32,7 +32,7 @@ rules:
 scriptings:
   - schedule:
       name: po0-fw-cron
-      cron: "*/5 * * * *"
+      cron: "*/1 * * * *"
       script_url: https://raw.githubusercontent.com/h2sy60/po0fw/main/egern/po0-firewall-whitelist.js
       timeout: 60
       env:

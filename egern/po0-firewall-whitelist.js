@@ -133,15 +133,18 @@ function isRetryableServerError(status, text) {
 // "HTTP error! status: 403, body: ..."），不会把 resp 交回来。
 // 必须从 error message 里把 status/body 解析出来，走统一处理，
 // 否则 403 槽位冲突分支永远走不到，只会弹裸的 HTTP error。
-async function httpPostOnce(ctx, url) {
+async function httpOnce(ctx, url, method) {
   let text = "";
   let status = 0;
   try {
-    const resp = await ctx.http.post(url, {
-      headers: { "Content-Type": "application/json" },
-      body: "",
-      timeout: 15000,
-    });
+    const resp =
+      method === "GET"
+        ? await ctx.http.get(url, { timeout: 15000 })
+        : await ctx.http.post(url, {
+            headers: { "Content-Type": "application/json" },
+            body: "",
+            timeout: 15000,
+          });
     status = resp.status;
     try {
       text = await resp.text();
@@ -160,20 +163,23 @@ async function httpPostOnce(ctx, url) {
   return { status: status, text: text };
 }
 
-async function apiCall(ctx, token, slot, apiBases) {
-  let path = encodeURIComponent(token) + "/add";
-  if (slot !== null && slot !== undefined && slot !== "") {
-    path += "?slot=" + encodeURIComponent(slot);
-  }
+// 带重试的单次 API 请求：每次重试按顺序轮换主/备端点
+async function requestWithRetry(ctx, method, path, apiBases, attempts) {
   let r = null;
   let exhausted = false;
-  for (let attempt = 1; attempt <= HTTP_RETRY; attempt++) {
-    r = await httpPostOnce(ctx, apiBases[(attempt - 1) % apiBases.length] + path);
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    r = await httpOnce(ctx, apiBases[(attempt - 1) % apiBases.length] + path, method);
     if (!r.netError && !isRetryableServerError(r.status, r.text)) break;
-    if (attempt < HTTP_RETRY) await sleep(HTTP_RETRY_DELAY_MS * attempt);
+    if (attempt < attempts) await sleep(HTTP_RETRY_DELAY_MS * attempt);
     else exhausted = true;
   }
-  if (r.netError) return { error: r.netError + "（已重试 " + HTTP_RETRY + " 次）" };
+  return { r: r, exhausted: exhausted, attempts: attempts };
+}
+
+// 解析 API 响应为统一结果；isWrite 时 403 才是槽位冲突
+function parseApiResult(res, isWrite) {
+  const r = res.r;
+  if (r.netError) return { error: r.netError + "（已重试 " + res.attempts + " 次）" };
   const status = r.status;
   const text = r.text;
   let data = null;
@@ -181,7 +187,7 @@ async function apiCall(ctx, token, slot, apiBases) {
     data = JSON.parse(text);
   } catch (e) {}
   // 带槽位写入且本机 IP 已占用别的槽位 → 服务端 403 冲突，需去 UI 删旧槽位
-  if (status === 403) {
+  if (isWrite && status === 403) {
     return {
       error: "槽位冲突：本机 IP 已在其它槽位，请先去 UI 删除",
       conflict: true,
@@ -197,7 +203,7 @@ async function apiCall(ctx, token, slot, apiBases) {
       (data && (data.message || data.error)) ||
       String(text || "").trim().slice(0, 80) ||
       "请求被拒绝";
-    const retrySuffix = exhausted ? "（已重试 " + HTTP_RETRY + " 次）" : "";
+    const retrySuffix = res.exhausted ? "（已重试 " + res.attempts + " 次）" : "";
     return { error: "HTTP " + errStatus + ": " + msg + retrySuffix };
   }
   if (!data || typeof data !== "object") {
@@ -221,6 +227,37 @@ async function apiCall(ctx, token, slot, apiBases) {
       return sameC24(ip, data.currentIp);
     });
   return data;
+}
+
+// 先只读检查（GET，不带 /add）、缺失才写（POST /add），与 po0clash 一致：
+// 已加白且槽位符合（或未指定槽位）时不发写入；防火墙未启用也不写。
+// 检查请求本身失败时仍走写入路径兜底，保证旧行为不被检查环节拖垮。
+async function apiCall(ctx, token, slot, apiBases) {
+  const basePath = encodeURIComponent(token);
+  const check = parseApiResult(
+    await requestWithRetry(ctx, "GET", basePath, apiBases, 2),
+    false
+  );
+  if (!check.error) {
+    if (check.enabled === false) return check;
+    if (check.applied) {
+      const wantSlot = slot !== null && slot !== undefined && slot !== "";
+      if (!wantSlot) return check;
+      const pinned = check.whitelist.some(function (ip) {
+        return sameC24(ip, check.currentIp) && String(check.slotOf[ip]) === String(slot);
+      });
+      if (pinned) return check;
+      // 已在名单但槽位不对，继续写入把 IP 钉到指定槽位
+    }
+  }
+  let path = basePath + "/add";
+  if (slot !== null && slot !== undefined && slot !== "") {
+    path += "?slot=" + encodeURIComponent(slot);
+  }
+  return parseApiResult(
+    await requestWithRetry(ctx, "POST", path, apiBases, HTTP_RETRY),
+    true
+  );
 }
 
 // 任一侧为 /24 段时按前三段比较，两侧均为精确 IP 时要求全等

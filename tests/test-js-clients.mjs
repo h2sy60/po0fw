@@ -285,9 +285,13 @@ function runSharedClient({
       },
       notify: (n) => notices.push(n),
       http: {
+        async get(url) {
+          callCount++;
+          return handler(url, callCount, "GET");
+        },
         async post(url) {
           callCount++;
-          return handler(url, callCount);
+          return handler(url, callCount, "POST");
         },
       },
     });
@@ -367,7 +371,7 @@ function runSharedClient({
     await egernMain(makeCtx("pgnfw_eg1@0", urlHandler, "198.51.100.7"));
     assert.match(
       seenUrls[0],
-      /^https:\/\/198\.51\.100\.7\/api\/firewall\/pgnfw_eg1\/add\?slot=0$/
+      /^https:\/\/198\.51\.100\.7\/api\/firewall\/pgnfw_eg1$/
     );
     assert.match(seenUrls[1], /^https:\/\/124\.221\.69\.228\/api\/firewall\//);
     await egernMain(makeCtx("pgnfw_eg1@0", urlHandler, "not-an-ip"));
@@ -391,10 +395,34 @@ function runSharedClient({
       })
     );
     assert.deepEqual(egUrls, [
-      "https://43.142.1.200/api/firewall/pgnfw_egfo/add",
-      "https://124.221.69.228/api/firewall/pgnfw_egfo/add",
+      "https://43.142.1.200/api/firewall/pgnfw_egfo",
+      "https://124.221.69.228/api/firewall/pgnfw_egfo",
     ]);
     assert.match(notices[0].subtitle, /po0 加白 1\/1/);
+
+    // 先检查后写：已加白只发 GET 不写；未加白才 POST /add
+    const cwCalls = [];
+    const cwHandler = (listed) => async (url, _n, method) => {
+      cwCalls.push(method + " " + url);
+      return {
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            enabled: true,
+            currentIp: "203.0.113.0/24",
+            limit: 5,
+            whitelist: listed ? [{ ip: "203.0.113.0/24", slot: null }] : [],
+          }),
+      };
+    };
+    await egernMain(makeCtx("pgnfw_egcw", cwHandler(true)));
+    assert.deepEqual(cwCalls, ["GET https://43.142.1.200/api/firewall/pgnfw_egcw"]);
+    cwCalls.length = 0;
+    await egernMain(makeCtx("pgnfw_egcw", cwHandler(false)));
+    assert.deepEqual(cwCalls, [
+      "GET https://43.142.1.200/api/firewall/pgnfw_egcw",
+      "POST https://43.142.1.200/api/firewall/pgnfw_egcw/add",
+    ]);
   } finally {
     fs.rmSync(tmpEgern, { force: true });
   }
