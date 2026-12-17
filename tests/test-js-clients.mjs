@@ -274,8 +274,8 @@ function runSharedClient({
     const notices = [];
     let callCount = 0;
 
-    const makeCtx = (tokens, handler) => ({
-      env: { tokens },
+    const makeCtx = (tokens, handler, api_ip) => ({
+      env: { tokens, api_ip },
       device: { cellular: { carrier: "CMCC" }, wifi: {} },
       storage: {
         get: (k) => kv.get(k) ?? null,
@@ -343,6 +343,37 @@ function runSharedClient({
     // 主端点网络失败时，重试切到备用端点
     const egUrls = [];
     notices.length = 0;
+    // 自定义 api_ip 时主端点打到指定 IP、失败轮换到旧官方 IP 备用；
+    // 非法值回退内置主端点
+    const seenUrls = [];
+    let failFirst = true;
+    const urlHandler = async (url) => {
+      seenUrls.push(url);
+      if (failFirst) {
+        failFirst = false;
+        throw new Error("network unreachable");
+      }
+      return {
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            enabled: true,
+            currentIp: "203.0.113.0/24",
+            limit: 5,
+            whitelist: [{ ip: "203.0.113.0/24", slot: 0 }],
+          }),
+      };
+    };
+    await egernMain(makeCtx("pgnfw_eg1@0", urlHandler, "198.51.100.7"));
+    assert.match(
+      seenUrls[0],
+      /^https:\/\/198\.51\.100\.7\/api\/firewall\/pgnfw_eg1\/add\?slot=0$/
+    );
+    assert.match(seenUrls[1], /^https:\/\/124\.221\.69\.228\/api\/firewall\//);
+    await egernMain(makeCtx("pgnfw_eg1@0", urlHandler, "not-an-ip"));
+    assert.match(seenUrls[2], /^https:\/\/43\.142\.1\.200\/api\/firewall\//);
+    notices.length = 0;
+
     await egernMain(
       makeCtx("pgnfw_egfo", async (url) => {
         egUrls.push(url);

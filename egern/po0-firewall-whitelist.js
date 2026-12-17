@@ -10,12 +10,37 @@
  *   出口 IP 加白。token 走 URL 路径；服务端对已在白名单的 IP 幂等；写满 5 个后按
  *   写入时间 FIFO 淘汰（带 slot 的行永不淘汰）。token 来自模块参数 tokens
  *   （ctx.env.tokens），可带 @槽位 后缀（pgnfw_xxx@0）钉固定坑位。
+ *   主端点 IP 来自模块参数 api_ip（ctx.env.api_ip），默认内置官方主端点；
+ *   模块的第一条直连规则与本脚本共用同一参数，用户改一处两处同步。
+ *   旧官方 IP 保留为备用端点，重试时轮换。api_ip 缺失或不是合法 IPv4
+ *   时回退内置主端点，保证旧版模块配置（无此参数）照常运行。
  * 加白粒度为 C 段（/24）：服务端把 whitelist 条目和 currentIp 归一化成
  *   x.x.x.0/24 回显，同段换 IP 不产生新写入；匹配用 sameC24() 兼容混杂格式。
  */
 
 // 主端点在前；每次重试按顺序轮换端点。两个 IP 都须在模块里配 DIRECT 规则，否则会把代理节点 IP 加白
-const API_BASES = ["https://43.142.1.200/api/firewall/", "https://124.221.69.228/api/firewall/"]; // + <token> + "/add"
+const DEFAULT_API_IP = "43.142.1.200";
+const FALLBACK_API_IP = "124.221.69.228";
+
+// 解析模块参数 api_ip 生成端点列表：主端点在前、旧官方 IP 备用在后，
+// 每次重试按顺序轮换。api_ip 只接受裸 IPv4（容忍误填的 https:// 前缀与
+// 尾部斜杠）；缺失或非法一律回退内置主端点，旧配置行为与上游一致。
+// 两个 IP 都须在模块里配 DIRECT 规则，否则会把代理节点 IP 加白。
+function resolveApiBases(raw) {
+  let ip = String(raw || "").trim();
+  ip = ip.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+  const parts = ip.split(".");
+  const valid =
+    parts.length === 4 &&
+    parts.every(function (p) {
+      return /^\d{1,3}$/.test(p) && Number(p) <= 255;
+    });
+  const primary = valid ? ip : DEFAULT_API_IP;
+  const ips = primary === FALLBACK_API_IP ? [primary] : [primary, FALLBACK_API_IP];
+  return ips.map(function (x) {
+    return "https://" + x + "/api/firewall/";
+  });
+}
 const STORE_PREFIX = "po0_fw_";
 const HIST_WINDOW_MS = 24 * 3600 * 1000; // 📶 标记的记账窗口
 
@@ -135,7 +160,7 @@ async function httpPostOnce(ctx, url) {
   return { status: status, text: text };
 }
 
-async function apiCall(ctx, token, slot) {
+async function apiCall(ctx, token, slot, apiBases) {
   let path = encodeURIComponent(token) + "/add";
   if (slot !== null && slot !== undefined && slot !== "") {
     path += "?slot=" + encodeURIComponent(slot);
@@ -143,7 +168,7 @@ async function apiCall(ctx, token, slot) {
   let r = null;
   let exhausted = false;
   for (let attempt = 1; attempt <= HTTP_RETRY; attempt++) {
-    r = await httpPostOnce(ctx, API_BASES[(attempt - 1) % API_BASES.length] + path);
+    r = await httpPostOnce(ctx, apiBases[(attempt - 1) % apiBases.length] + path);
     if (!r.netError && !isRetryableServerError(r.status, r.text)) break;
     if (attempt < HTTP_RETRY) await sleep(HTTP_RETRY_DELAY_MS * attempt);
     else exhausted = true;
@@ -212,13 +237,13 @@ function sameC24(a, b) {
   );
 }
 
-async function ensure(ctx, item, index, cellular) {
+async function ensure(ctx, item, index, cellular, apiBases) {
   const kvState = STORE_PREFIX + index;
   const kvHist = STORE_PREFIX + "hist_" + index;
   if (item.invalidError) {
     return { kvState: kvState, kvHist: kvHist, slot: item.slot, st: { error: item.invalidError } };
   }
-  const st = await apiCall(ctx, item.token, item.slot);
+  const st = await apiCall(ctx, item.token, item.slot, apiBases);
   if (st.applied) {
     const hist = readHistory(ctx, kvHist);
     const last = hist.length ? hist[hist.length - 1] : null;
@@ -275,9 +300,10 @@ export default async function (ctx) {
     }
 
     const cellular = onCellular(ctx);
+    const apiBases = resolveApiBases(ctx.env && ctx.env.api_ip);
     const results = await Promise.all(
       tokens.map(function (t, i) {
-        return ensure(ctx, t, i, cellular);
+        return ensure(ctx, t, i, cellular, apiBases);
       })
     );
 
