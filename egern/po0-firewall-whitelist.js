@@ -244,10 +244,12 @@ async function apiCall(ctx, token, slot, apiBases) {
       const wantSlot = slot !== null && slot !== undefined && slot !== "";
       if (!wantSlot) return check;
       const pinned = check.whitelist.some(function (ip) {
-        return sameC24(ip, check.currentIp) && String(check.slotOf[ip]) === String(slot);
+        return sameC24(ip, check.currentIp) && check.slotOf[ip] !== undefined;
       });
       if (pinned) return check;
-      // 已在名单但槽位不对，继续写入把 IP 钉到指定槽位
+      // 已在名单但只是流动坑位，继续写入把 IP 钉到指定槽位。
+      // 若已在任一固定槽位（同 token 多人同 Wi-Fi 时可能不是自己
+      // 的槽位）即视为达标：固定坑效果相同，强行改槽只会 403。
     }
   }
   let path = basePath + "/add";

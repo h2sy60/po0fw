@@ -430,6 +430,24 @@ function runSharedClient({
     await egernMain(makeCtx("pgnfw_egcw", cwHandler(true)));
     assert.deepEqual(cwCalls, []);
     kv.delete("po0_fw_lock");
+
+    // 任一固定槽位达标：同 token @1、IP 已在 0 号槽时只检查不写
+    cwCalls.length = 0;
+    const slotHandler = async (url, _n, method) => {
+      cwCalls.push(method + " " + url);
+      return {
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            enabled: true,
+            currentIp: "203.0.113.0/24",
+            limit: 5,
+            whitelist: [{ ip: "203.0.113.0/24", slot: 0 }],
+          }),
+      };
+    };
+    await egernMain(makeCtx("pgnfw_egcw@1", slotHandler));
+    assert.deepEqual(cwCalls, ["GET https://43.142.1.200/api/firewall/pgnfw_egcw"]);
   } finally {
     fs.rmSync(tmpEgern, { force: true });
   }
