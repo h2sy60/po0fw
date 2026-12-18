@@ -423,6 +423,13 @@ function runSharedClient({
       "GET https://43.142.1.200/api/firewall/pgnfw_egcw",
       "POST https://43.142.1.200/api/firewall/pgnfw_egcw/add",
     ]);
+
+    // 防重入：锁未过期时整轮跳过，不发任何请求
+    cwCalls.length = 0;
+    kv.set("po0_fw_lock", String(Date.now()));
+    await egernMain(makeCtx("pgnfw_egcw", cwHandler(true)));
+    assert.deepEqual(cwCalls, []);
+    kv.delete("po0_fw_lock");
   } finally {
     fs.rmSync(tmpEgern, { force: true });
   }

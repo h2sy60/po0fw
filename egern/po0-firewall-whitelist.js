@@ -325,6 +325,16 @@ function describe(ctx, index, c) {
 }
 
 export default async function (ctx) {
+  // 防重入：30 秒巡检下，网络全挂时一轮重试最坏可跑约 80 秒，
+  // 上一轮未结束就跳过本轮，避免多实例重叠重复请求/通知。
+  // 锁带 90 秒过期，脚本被超时杀掉也不会把后续巡检永久锁死。
+  const lockKey = STORE_PREFIX + "lock";
+  const lockNow = Date.now();
+  try {
+    const prev = Number(ctx.storage.get(lockKey));
+    if (prev && lockNow >= prev && lockNow - prev < 90000) return;
+    ctx.storage.set(lockKey, String(lockNow));
+  } catch (e) {}
   try {
     const tokens = parseTokens(ctx.env && ctx.env.tokens);
     if (tokens.length === 0) {
@@ -377,5 +387,9 @@ export default async function (ctx) {
   } catch (e) {
     const msg = String((e && e.message) || e);
     ctx.notify({ title: "po0 防火墙加白", subtitle: "脚本异常", body: msg });
+  } finally {
+    try {
+      if (ctx.storage.get(lockKey) === String(lockNow)) ctx.storage.set(lockKey, "");
+    } catch (e) {}
   }
 }
