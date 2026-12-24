@@ -448,6 +448,11 @@ function runSharedClient({
     };
     await egernMain(makeCtx("pgnfw_egcw@1", slotHandler));
     assert.deepEqual(cwCalls, ["GET https://43.142.1.200/api/firewall/pgnfw_egcw"]);
+
+    // 浮动位也算达标：同 token @1、IP 只在流动坑位时只检查不写，不钉槽
+    cwCalls.length = 0;
+    await egernMain(makeCtx("pgnfw_egcw@1", cwHandler(true)));
+    assert.deepEqual(cwCalls, ["GET https://43.142.1.200/api/firewall/pgnfw_egcw"]);
   } finally {
     fs.rmSync(tmpEgern, { force: true });
   }

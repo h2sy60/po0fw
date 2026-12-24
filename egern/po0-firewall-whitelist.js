@@ -229,8 +229,10 @@ function parseApiResult(res, isWrite) {
   return data;
 }
 
-// 先只读检查（GET，不带 /add）、缺失才写（POST /add），与 po0clash 一致：
-// 已加白且槽位符合（或未指定槽位）时不发写入；防火墙未启用也不写。
+// 先只读检查（GET，不带 /add）、缺失才写（POST /add）：
+// 出口已在白名单即达标，浮动位也算，不再写入钉槽——已能用的 IP
+// 强行改槽会顶替槽位原占用者、多设备同 token 时互相抢槽。
+// @槽位只在首次写入（出口不在名单）时决定落点。防火墙未启用不写。
 // 检查请求本身失败时仍走写入路径兜底，保证旧行为不被检查环节拖垮。
 async function apiCall(ctx, token, slot, apiBases) {
   const basePath = encodeURIComponent(token);
@@ -240,17 +242,7 @@ async function apiCall(ctx, token, slot, apiBases) {
   );
   if (!check.error) {
     if (check.enabled === false) return check;
-    if (check.applied) {
-      const wantSlot = slot !== null && slot !== undefined && slot !== "";
-      if (!wantSlot) return check;
-      const pinned = check.whitelist.some(function (ip) {
-        return sameC24(ip, check.currentIp) && check.slotOf[ip] !== undefined;
-      });
-      if (pinned) return check;
-      // 已在名单但只是流动坑位，继续写入把 IP 钉到指定槽位。
-      // 若已在任一固定槽位（同 token 多人同 Wi-Fi 时可能不是自己
-      // 的槽位）即视为达标：固定坑效果相同，强行改槽只会 403。
-    }
+    if (check.applied) return check;
   }
   let path = basePath + "/add";
   if (slot !== null && slot !== undefined && slot !== "") {
