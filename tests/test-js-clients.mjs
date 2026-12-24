@@ -296,21 +296,35 @@ function runSharedClient({
       },
     });
 
-    // 403 槽位冲突首次运行弹通知
-    await egernMain(
-      makeCtx("pgnfw_eg1@1", () => {
+    // 403 槽位冲突首次运行弹通知：GET 未加白 → POST 主端点 403，
+    // 确定性错误不换备用端点
+    const conflictCalls = [];
+    const conflictHandler = async (url, _n, method) => {
+      conflictCalls.push(method + " " + url);
+      if (method === "POST") {
         throw new Error('HTTP error! status: 403, body: {"currentIp":"203.0.113.0/24"}');
-      })
-    );
+      }
+      return {
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            enabled: true,
+            currentIp: "203.0.113.0/24",
+            limit: 5,
+            whitelist: [],
+          }),
+      };
+    };
+    await egernMain(makeCtx("pgnfw_eg1@1", conflictHandler));
     assert.equal(notices.length, 1);
     assert.match(notices[0].body, /槽位冲突/);
+    assert.deepEqual(conflictCalls, [
+      "GET https://43.142.1.200/api/firewall/pgnfw_eg1",
+      "POST https://43.142.1.200/api/firewall/pgnfw_eg1/add?slot=1",
+    ]);
 
     // 关键回归验证：Egern 持续失败时第二次运行必须继续弹通知，不能静默吞掉！
-    await egernMain(
-      makeCtx("pgnfw_eg1@1", () => {
-        throw new Error('HTTP error! status: 403, body: {"currentIp":"203.0.113.0/24"}');
-      })
-    );
+    await egernMain(makeCtx("pgnfw_eg1@1", conflictHandler));
     assert.equal(notices.length, 2);
 
     // 恢复正常后弹一次成功通知，随后例行相同状态保持静默
@@ -453,6 +467,74 @@ function runSharedClient({
     cwCalls.length = 0;
     await egernMain(makeCtx("pgnfw_egcw@1", cwHandler(true)));
     assert.deepEqual(cwCalls, ["GET https://43.142.1.200/api/firewall/pgnfw_egcw"]);
+
+    // 主端点为准：主端点没加白不查备用，直接 POST 主端点（带 @ 落固定槽）
+    cwCalls.length = 0;
+    await egernMain(makeCtx("pgnfw_egcw@2", cwHandler(false)));
+    assert.deepEqual(cwCalls, [
+      "GET https://43.142.1.200/api/firewall/pgnfw_egcw",
+      "POST https://43.142.1.200/api/firewall/pgnfw_egcw/add?slot=2",
+    ]);
+
+    // 主端点 GET 网络失败才走备用：备用 GET 未加白 → POST 备用
+    cwCalls.length = 0;
+    const fallbackHandler = async (url, _n, method) => {
+      cwCalls.push(method + " " + url);
+      if (url.startsWith("https://43.142.1.200/")) {
+        throw new Error("network unreachable");
+      }
+      return {
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            enabled: true,
+            currentIp: "203.0.113.0/24",
+            limit: 5,
+            whitelist: method === "POST" ? [{ ip: "203.0.113.0/24", slot: null }] : [],
+          }),
+      };
+    };
+    await egernMain(makeCtx("pgnfw_egcw", fallbackHandler));
+    assert.deepEqual(cwCalls, [
+      "GET https://43.142.1.200/api/firewall/pgnfw_egcw",
+      "GET https://124.221.69.228/api/firewall/pgnfw_egcw",
+      "POST https://124.221.69.228/api/firewall/pgnfw_egcw/add",
+    ]);
+
+    // 确定性错误不换端点：主端点 GET 返回规范 JSON 错误直接返回
+    cwCalls.length = 0;
+    const deterministicHandler = async (url, _n, method) => {
+      cwCalls.push(method + " " + url);
+      throw new Error('HTTP error! status: 400, body: {"message":"invalid token"}');
+    };
+    await egernMain(makeCtx("pgnfw_egcw", deterministicHandler));
+    assert.deepEqual(cwCalls, ["GET https://43.142.1.200/api/firewall/pgnfw_egcw"]);
+
+    // POST 主端点可重试失败：换备用先 GET 复查，已加白则不再写
+    cwCalls.length = 0;
+    const postFailHandler = async (url, _n, method) => {
+      cwCalls.push(method + " " + url);
+      if (method === "POST") {
+        throw new Error("HTTP error! status: 502, body: Bad Gateway");
+      }
+      const primary = url.startsWith("https://43.142.1.200/");
+      return {
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            enabled: true,
+            currentIp: "203.0.113.0/24",
+            limit: 5,
+            whitelist: primary ? [] : [{ ip: "203.0.113.0/24", slot: null }],
+          }),
+      };
+    };
+    await egernMain(makeCtx("pgnfw_egcw", postFailHandler));
+    assert.deepEqual(cwCalls, [
+      "GET https://43.142.1.200/api/firewall/pgnfw_egcw",
+      "POST https://43.142.1.200/api/firewall/pgnfw_egcw/add",
+      "GET https://124.221.69.228/api/firewall/pgnfw_egcw",
+    ]);
   } finally {
     fs.rmSync(tmpEgern, { force: true });
   }

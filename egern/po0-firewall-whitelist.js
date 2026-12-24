@@ -12,18 +12,18 @@
  *   （ctx.env.tokens），可带 @槽位 后缀（pgnfw_xxx@0）钉固定坑位。
  *   主端点 IP 来自模块参数 api_ip（ctx.env.api_ip），默认内置官方主端点；
  *   模块的第一条直连规则与本脚本共用同一参数，用户改一处两处同步。
- *   旧官方 IP 保留为备用端点，重试时轮换。api_ip 缺失或不是合法 IPv4
+ *   旧官方 IP 保留为备用端点，主端点可重试失败时才切换。api_ip 缺失或不是合法 IPv4
  *   时回退内置主端点，保证旧版模块配置（无此参数）照常运行。
  * 加白粒度为 C 段（/24）：服务端把 whitelist 条目和 currentIp 归一化成
  *   x.x.x.0/24 回显，同段换 IP 不产生新写入；匹配用 sameC24() 兼容混杂格式。
  */
 
-// 主端点在前；每次重试按顺序轮换端点。两个 IP 都须在模块里配 DIRECT 规则，否则会把代理节点 IP 加白
+// 主端点在前、备用在后；以主端点为准，仅可重试失败时切换。两个 IP 都须在模块里配 DIRECT 规则，否则会把代理节点 IP 加白
 const DEFAULT_API_IP = "43.142.1.200";
 const FALLBACK_API_IP = "124.221.69.228";
 
-// 解析模块参数 api_ip 生成端点列表：主端点在前、旧官方 IP 备用在后，
-// 每次重试按顺序轮换。api_ip 只接受裸 IPv4（容忍误填的 https:// 前缀与
+// 解析模块参数 api_ip 生成端点列表：主端点在前、旧官方 IP 备用在后。
+// api_ip 只接受裸 IPv4（容忍误填的 https:// 前缀与
 // 尾部斜杠）；缺失或非法一律回退内置主端点，旧配置行为与上游一致。
 // 两个 IP 都须在模块里配 DIRECT 规则，否则会把代理节点 IP 加白。
 function resolveApiBases(raw) {
@@ -112,8 +112,8 @@ function sleep(ms) {
 }
 
 // po0 API 偶发瞬时异常：返回裸 400（body 仅 "Error"）/ 5xx，几秒后同一
-// token 即成功。请求幂等，重试安全。规范 JSON 错误（如 token 无效）不重试。
-const HTTP_RETRY = 3;
+// token 即成功。这类可重试失败换备用端点重新走；规范 JSON 错误（如
+// token 无效）与 403 槽位冲突是确定性错误，直接返回不换端点。
 const HTTP_RETRY_DELAY_MS = 1500;
 
 function isRetryableServerError(status, text) {
@@ -139,7 +139,7 @@ async function httpOnce(ctx, url, method) {
   try {
     const resp =
       method === "GET"
-        ? await ctx.http.get(url, { timeout: 15000 })
+        ? await ctx.http.get(url, { timeout: 5000 })
         : await ctx.http.post(url, {
             headers: { "Content-Type": "application/json" },
             body: "",
@@ -163,23 +163,11 @@ async function httpOnce(ctx, url, method) {
   return { status: status, text: text };
 }
 
-// 带重试的单次 API 请求：每次重试按顺序轮换主/备端点
-async function requestWithRetry(ctx, method, path, apiBases, attempts) {
-  let r = null;
-  let exhausted = false;
-  for (let attempt = 1; attempt <= attempts; attempt++) {
-    r = await httpOnce(ctx, apiBases[(attempt - 1) % apiBases.length] + path, method);
-    if (!r.netError && !isRetryableServerError(r.status, r.text)) break;
-    if (attempt < attempts) await sleep(HTTP_RETRY_DELAY_MS * attempt);
-    else exhausted = true;
-  }
-  return { r: r, exhausted: exhausted, attempts: attempts };
-}
-
-// 解析 API 响应为统一结果；isWrite 时 403 才是槽位冲突
-function parseApiResult(res, isWrite) {
-  const r = res.r;
-  if (r.netError) return { error: r.netError + "（已重试 " + res.attempts + " 次）" };
+// 解析 API 响应为统一结果；isWrite 时 403 才是槽位冲突。
+// error 结果带 retryable 标记：true 表示可换下一个端点重新走，
+// false 表示确定性错误（403/规范 JSON 错误）直接返回。
+function parseApiResult(r, isWrite) {
+  if (r.netError) return { error: r.netError, retryable: true };
   const status = r.status;
   const text = r.text;
   let data = null;
@@ -191,6 +179,7 @@ function parseApiResult(res, isWrite) {
     return {
       error: "槽位冲突：本机 IP 已在其它槽位，请先去 UI 删除",
       conflict: true,
+      retryable: false,
       currentIp: data && data.currentIp,
     };
   }
@@ -203,11 +192,14 @@ function parseApiResult(res, isWrite) {
       (data && (data.message || data.error)) ||
       String(text || "").trim().slice(0, 80) ||
       "请求被拒绝";
-    const retrySuffix = res.exhausted ? "（已重试 " + res.attempts + " 次）" : "";
-    return { error: "HTTP " + errStatus + ": " + msg + retrySuffix };
+    return {
+      error: "HTTP " + errStatus + ": " + msg,
+      retryable: isRetryableServerError(status, text) ||
+        errStatus >= 500 || errStatus === 429,
+    };
   }
   if (!data || typeof data !== "object") {
-    return { error: "响应异常: " + String(text).slice(0, 80) };
+    return { error: "响应异常: " + String(text).slice(0, 80), retryable: true };
   }
   // 服务端按 C 段（/24）加白，whitelist 与 currentIp 都可能是 x.x.x.0/24
   // whitelist 元素为 {ip, slot} 对象：记下 ip→slot 再摊平成 IP 数组
@@ -229,29 +221,42 @@ function parseApiResult(res, isWrite) {
   return data;
 }
 
-// 先只读检查（GET，不带 /add）、缺失才写（POST /add）：
+// 主端点为准：逐个端点走「GET 只读检查 → 缺失才 POST 同一端点写入」。
 // 出口已在白名单即达标，浮动位也算，不再写入钉槽——已能用的 IP
 // 强行改槽会顶替槽位原占用者、多设备同 token 时互相抢槽。
 // @槽位只在首次写入（出口不在名单）时决定落点。防火墙未启用不写。
-// 检查请求本身失败时仍走写入路径兜底，保证旧行为不被检查环节拖垮。
+// 可重试失败（网络/超时/5xx/429/裸非 JSON 错误）换下一个端点从 GET
+// 重新走（POST 失败也先 GET 复查，避免重复写）；确定性错误直接返回。
+// 所有端点都可重试失败则返回错误，本轮不写，等下一轮巡检。
 async function apiCall(ctx, token, slot, apiBases) {
   const basePath = encodeURIComponent(token);
-  const check = parseApiResult(
-    await requestWithRetry(ctx, "GET", basePath, apiBases, 2),
-    false
-  );
-  if (!check.error) {
+  let addPath = basePath + "/add";
+  if (slot !== null && slot !== undefined && slot !== "") {
+    addPath += "?slot=" + encodeURIComponent(slot);
+  }
+  let lastError = null;
+  for (let i = 0; i < apiBases.length; i++) {
+    if (i > 0) await sleep(HTTP_RETRY_DELAY_MS);
+    const check = parseApiResult(
+      await httpOnce(ctx, apiBases[i] + basePath, "GET"),
+      false
+    );
+    if (check.error) {
+      if (!check.retryable) return check;
+      lastError = check;
+      continue;
+    }
     if (check.enabled === false) return check;
     if (check.applied) return check;
+    const written = parseApiResult(
+      await httpOnce(ctx, apiBases[i] + addPath, "POST"),
+      true
+    );
+    if (!written.error) return written;
+    if (!written.retryable) return written;
+    lastError = written;
   }
-  let path = basePath + "/add";
-  if (slot !== null && slot !== undefined && slot !== "") {
-    path += "?slot=" + encodeURIComponent(slot);
-  }
-  return parseApiResult(
-    await requestWithRetry(ctx, "POST", path, apiBases, HTTP_RETRY),
-    true
-  );
+  return lastError || { error: "无可用端点" };
 }
 
 // 任一侧为 /24 段时按前三段比较，两侧均为精确 IP 时要求全等
@@ -319,7 +324,7 @@ function describe(ctx, index, c) {
 }
 
 export default async function (ctx) {
-  // 防重入：30 秒巡检下，网络全挂时一轮重试最坏可跑约 80 秒，
+  // 防重入：30 秒巡检下，网络全挂时一轮主备切换最坏可跑约 42 秒，
   // 上一轮未结束就跳过本轮，避免多实例重叠重复请求/通知。
   // 锁带 90 秒过期，脚本被超时杀掉也不会把后续巡检永久锁死。
   const lockKey = STORE_PREFIX + "lock";
